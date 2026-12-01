@@ -21,3 +21,6 @@ data/inputs/*
 !data/inputs/.keep
 data/puzzles/*
 !data/puzzles/.keep
+
+# Local cargo overrides
+.cargo/local.toml

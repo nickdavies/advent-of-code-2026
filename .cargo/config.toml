@@ -1,3 +1,6 @@
+# Optional, gitignored local overrides (e.g. [patch] git deps to sibling checkouts).
+include = [{ path = "local.toml", optional = true }]
+
 [alias]
 scaffold = "run --quiet --release -- scaffold"
 download = "run --quiet --release -- download"
