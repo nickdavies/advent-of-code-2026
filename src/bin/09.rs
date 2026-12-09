@@ -1,13 +1,9 @@
-#![allow(unused_imports)]
 advent_of_code::solution!(9);
 
 use anyhow::{Context, Result, anyhow};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::mem;
+use std::collections::BTreeSet;
 
-use aoc_lib::grid::{Direction, Location, Map, UnboundLocation};
-use aoc_lib::parse::preamble::*;
+use aoc_lib::grid::{Direction, Location, Map};
 
 use advent_of_code::template::RunType;
 
@@ -71,7 +67,7 @@ impl TraceType {
         })
     }
 
-    fn into_parts(&self) -> Option<(Direction, Direction)> {
+    fn to_parts(&self) -> Option<(Direction, Direction)> {
         match self {
             Self::Obstruction => None,
             Self::Damaged => None,
@@ -145,10 +141,21 @@ fn print_cost(map: &Map<TraceType>) -> u64 {
     cost
 }
 
-fn populate_next(map: &Map<TraceType>) -> Result<Option<(Location, TraceType)>> {
+enum MatchType {
+    AllFilled,
+    Exhausted,
+    Invalid,
+    Single((Location, TraceType)),
+    Multi(Location, Vec<TraceType>),
+}
+
+fn populate_next(map: &Map<TraceType>) -> Result<MatchType> {
+    let mut needs_match = false;
+    let mut first_multi = None;
     for row in map.iter() {
         for (location, value) in row {
             if let TraceType::Damaged = value {
+                needs_match = true;
                 let mut loose_matches = Vec::new();
                 let mut strict_matches = Vec::new();
                 for dir in Direction::all() {
@@ -159,7 +166,7 @@ fn populate_next(map: &Map<TraceType>) -> Result<Option<(Location, TraceType)>> 
                             loose_matches.push(dir);
                         }
                         // Only strict joins will have parts
-                        if let Some(parts) = value.into_parts() {
+                        if let Some(parts) = value.to_parts() {
                             let inv = dir.invert();
                             // If we have an opposite edge to join to we have match
                             if parts.0 == inv || parts.1 == inv {
@@ -172,50 +179,157 @@ fn populate_next(map: &Map<TraceType>) -> Result<Option<(Location, TraceType)>> 
                 if strict_matches.len() == 2 {
                     let new_value = TraceType::from_parts(strict_matches[0], strict_matches[1])
                         .context("found invalid pairing")?;
-                    println!(
-                        "strict: {:?}->{:?} = {:?}",
-                        location, strict_matches, new_value
-                    );
-                    return Ok(Some((location.clone(), new_value)));
+                    return Ok(MatchType::Single((location.clone(), new_value)));
                 } else if loose_matches.len() == 2 && strict_matches.is_empty() {
                     let new_value = TraceType::from_parts(loose_matches[0], loose_matches[1])
                         .context("found invalid pairing")?;
-                    println!(
-                        "loose: {:?}->{:?} = {:?}",
-                        location, loose_matches, new_value
-                    );
-                    return Ok(Some((location.clone(), new_value)));
+                    return Ok(MatchType::Single((location.clone(), new_value)));
                 } else if loose_matches.len() == 1 && strict_matches.len() == 1 {
                     let new_value = TraceType::from_parts(strict_matches[0], loose_matches[0])
                         .context("found invalid pairing")?;
-                    println!(
-                        "mixed: {:?}->{:?}/{:?} = {:?}",
-                        location, strict_matches, loose_matches, new_value
-                    );
-                    return Ok(Some((location.clone(), new_value)));
+                    return Ok(MatchType::Single((location.clone(), new_value)));
+                } else if strict_matches.len() == 1 && loose_matches.len() == 2 {
+                    if first_multi.is_none() {
+                        let mut options = Vec::new();
+                        for loose in loose_matches.iter() {
+                            options.push(
+                                TraceType::from_parts(strict_matches[0], loose)
+                                    .context("got invalid pariing")?,
+                            );
+                        }
+                        first_multi = Some(MatchType::Multi(location.clone(), options));
+                    }
+                } else if strict_matches.is_empty() && loose_matches.len() > 2 {
+                    if first_multi.is_none() {
+                        let mut options = Vec::new();
+                        for a in loose_matches.iter() {
+                            for b in loose_matches.iter() {
+                                if a == b {
+                                    continue;
+                                }
+                                options.push(
+                                    TraceType::from_parts(a, b).context("got invalid pariing")?,
+                                );
+                            }
+                        }
+                        first_multi = Some(MatchType::Multi(location.clone(), options));
+                    }
+                } else if strict_matches.len() > 2 {
+                    return Ok(MatchType::Invalid);
                 }
             }
         }
     }
-    Ok(None)
+
+    Ok(match first_multi {
+        None => {
+            if needs_match {
+                MatchType::Exhausted
+            } else {
+                MatchType::AllFilled
+            }
+        }
+        Some(match_type) => match_type,
+    })
+}
+
+fn flood(start: Location, map: &Map<TraceType>, seen: &mut BTreeSet<Location>) -> bool {
+    let mut to_visit = vec![start];
+    while let Some(target) = to_visit.pop() {
+        let value = map.get(&target);
+        if let TraceType::Damaged = value {
+            return false;
+        }
+        seen.insert(target.clone());
+        if let Some(parts) = value.to_parts() {
+            if let Some(next) = map.go_direction(&target, &parts.0)
+                && !seen.contains(&next)
+            {
+                to_visit.push(next);
+            }
+            if let Some(next) = map.go_direction(&target, &parts.1)
+                && !seen.contains(&next)
+            {
+                to_visit.push(next);
+            }
+        }
+    }
+    true
+}
+
+fn fully_connected(map: &Map<TraceType>, target_count: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    flood(Location(0, 0), map, &mut seen);
+    seen.len() == target_count
+}
+
+fn try_fill(map: &mut Map<TraceType>, target_count: usize) -> Result<bool> {
+    let (loc, values) = match populate_next(map)? {
+        MatchType::AllFilled => return Ok(fully_connected(map, target_count)),
+        MatchType::Exhausted => return Ok(false),
+        MatchType::Invalid => return Ok(false),
+        MatchType::Single((loc, value)) => (loc, vec![value]),
+        MatchType::Multi(loc, values) => (loc, values),
+    };
+    for value in values {
+        *map.get_mut(&loc) = value;
+        let mut seen = BTreeSet::new();
+        // If we just created a closed loop this can't be the solution
+        if flood(loc.clone(), map, &mut seen) && seen.len() != target_count {
+            *map.get_mut(&loc) = TraceType::Damaged;
+        // See if we can find a valid fill this way
+        } else if try_fill(map, target_count)? {
+            return Ok(true);
+        // revert if not
+        } else {
+            *map.get_mut(&loc) = TraceType::Damaged;
+        }
+    }
+    Ok(false)
 }
 
 pub fn part_one(input: &str, _run_type: RunType) -> Result<Option<u64>, anyhow::Error> {
     let mut map: Map<TraceType> = input.try_into().context("failed to parse input")?;
 
-    while let Some((next_loc, next_value)) =
+    while let MatchType::Single((next_loc, next_value)) =
         populate_next(&map).context("failed to populate next")?
     {
-        println!("Setting {:?} to {}", next_loc, next_value.to_char());
         *map.get_mut(&next_loc) = next_value;
-        map.print(|c, _| c.to_char());
     }
+    map.print(|c, _| c.to_char());
+    populate_next(&map).context("failed to populate next")?;
 
     Ok(Some(print_cost(&map)))
 }
 
-pub fn part_two(_input: &str, _run_type: RunType) -> Result<Option<u32>, anyhow::Error> {
-    Ok(None)
+pub fn part_two(input: &str, _run_type: RunType) -> Result<Option<u64>, anyhow::Error> {
+    let mut map: Map<TraceType> = input.try_into().context("failed to parse input")?;
+
+    // First fill in all the obvious ones
+    while let MatchType::Single((next_loc, next_value)) =
+        populate_next(&map).context("failed to populate next")?
+    {
+        *map.get_mut(&next_loc) = next_value;
+    }
+    map.print(|c, _| c.to_char());
+
+    let mut target_count = 0;
+    for row in map.iter() {
+        for (_, value) in row {
+            if let TraceType::Obstruction = value {
+                continue;
+            }
+            target_count += 1;
+        }
+    }
+    Ok(
+        if try_fill(&mut map, target_count).context("failed to fill")? {
+            map.print(|c, _| c.to_char());
+            Some(print_cost(&map))
+        } else {
+            None
+        },
+    )
 }
 
 #[cfg(test)]
@@ -234,6 +348,24 @@ L-J";
     }
 
     #[test]
+    fn test_print_cost_full() -> anyhow::Result<()> {
+        let expected = "F7F-7F7F-7
+|||FJ||L7|
+||||FJL-J|
+|LJLJF---J
+L--7#L---7
+F--JF-7F7|
+|F7#L7||||
+|||F7|LJLJ
+|||||L---7
+LJLJL----J";
+        let map: Map<TraceType> = expected.try_into()?;
+        let result = print_cost(&map);
+        assert_eq!(result, 2663193);
+        Ok(())
+    }
+
+    #[test]
     fn test_part_one() -> anyhow::Result<()> {
         let expected = Some(1853455);
         let input = &advent_of_code::template::read_file_part("examples", DAY, 1);
@@ -245,7 +377,7 @@ L-J";
 
     #[test]
     fn test_part_two() -> anyhow::Result<()> {
-        let expected = None;
+        let expected = Some(2663193);
         let input = &advent_of_code::template::read_file_part("examples", DAY, 2);
         assert!(expected.is_none() || !input.is_empty(), "example 2 empty!");
         let result = part_two(input, RunType::Example)?;
